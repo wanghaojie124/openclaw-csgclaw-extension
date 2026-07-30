@@ -22,6 +22,16 @@ type CsgclawEventContext = {
   topic_id?: string;
 };
 
+type CsgclawAttachment = {
+  id?: string;
+  name?: string;
+  kind?: string;
+  media_type?: string;
+  size_bytes?: number;
+  download_url?: string;
+  workspace_path?: string;
+};
+
 type CsgclawSsePayload = {
   message_id?: string;
   room_id?: string;
@@ -32,6 +42,7 @@ type CsgclawSsePayload = {
   text?: string;
   timestamp?: string;
   mentions?: string[];
+  attachments?: CsgclawAttachment[];
   context?: CsgclawEventContext;
 };
 
@@ -98,6 +109,9 @@ const maxFailureReplyDetailLength = 1200;
 const maxMetadataDepth = 8;
 const workLeaseRenewIntervalMs = 5_000;
 const maxQueuedCsgclawMessages = 64;
+const csgclawAttachmentContextMarker = "[CSGClaw attachment context]";
+const csgclawAttachmentContextInstruction =
+  "The user attached the following files. Paths are relative to the agent workspace. Inspect relevant files before responding.";
 
 export class BoundedDispatchQueue {
   private readonly pending: Array<() => Promise<void>> = [];
@@ -173,6 +187,80 @@ function readRecord(v: unknown): Record<string, unknown> | undefined {
 
 function readString(v: unknown): string {
   return typeof v === "string" ? v.trim() : "";
+}
+
+export function appendCsgclawAttachmentContext(
+  body: string,
+  attachments: readonly CsgclawAttachment[] | undefined,
+): string {
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return body;
+  }
+  const normalized = attachments
+    .filter((attachment): attachment is CsgclawAttachment => Boolean(attachment && typeof attachment === "object"))
+    .map((attachment) => {
+      const item: Record<string, string | number> = {
+        name: readString(attachment.name) || readString(attachment.id) || "attachment",
+      };
+      const mediaType = readString(attachment.media_type);
+      if (mediaType) {
+        item.media_type = mediaType;
+      }
+      if (
+        typeof attachment.size_bytes === "number" &&
+        Number.isFinite(attachment.size_bytes) &&
+        attachment.size_bytes >= 0
+      ) {
+        item.size_bytes = attachment.size_bytes;
+      }
+      const workspacePath = readString(attachment.workspace_path);
+      if (workspacePath) {
+        item.workspace_path = workspacePath;
+      }
+      const downloadUrl = readString(attachment.download_url);
+      if (downloadUrl) {
+        item.download_url = downloadUrl;
+      }
+      return item;
+    });
+  if (normalized.length === 0) {
+    return body;
+  }
+  const bodyWithoutLegacyContext = stripLegacyCsgclawAttachmentContext(body);
+  const context = [
+    csgclawAttachmentContextMarker,
+    csgclawAttachmentContextInstruction,
+    JSON.stringify(normalized),
+  ].join("\n");
+  if (!bodyWithoutLegacyContext.trim()) {
+    return context;
+  }
+  return `${bodyWithoutLegacyContext.trimEnd()}\n\n${context}`;
+}
+
+function stripLegacyCsgclawAttachmentContext(body: string): string {
+  const prefixedMarker = `\n\n${csgclawAttachmentContextMarker}`;
+  const markerIndex = body.lastIndexOf(prefixedMarker);
+  const contextStart = markerIndex >= 0 ? markerIndex + 2 : body.startsWith(csgclawAttachmentContextMarker) ? 0 : -1;
+  if (contextStart < 0) {
+    return body;
+  }
+  const lines = body.slice(contextStart).split("\n");
+  if (
+    lines.length !== 3 ||
+    lines[0] !== csgclawAttachmentContextMarker ||
+    lines[1] !== csgclawAttachmentContextInstruction
+  ) {
+    return body;
+  }
+  try {
+    if (!Array.isArray(JSON.parse(lines[2]))) {
+      return body;
+    }
+  } catch {
+    return body;
+  }
+  return body.slice(0, markerIndex >= 0 ? markerIndex : 0);
 }
 
 function metadataValue(v: unknown, seen = new WeakSet<object>(), depth = maxMetadataDepth): unknown {
@@ -994,6 +1082,8 @@ export async function monitorCsgclawProvider(ctx: ChannelGatewayContext<Resolved
               return;
             }
 
+            const commandBody = rawBody;
+            const bodyForAgent = appendCsgclawAttachmentContext(rawBody, payload.attachments);
             const route = core.routing.resolveAgentRoute({
               cfg,
               channel: "csgclaw",
@@ -1006,14 +1096,14 @@ export async function monitorCsgclawProvider(ctx: ChannelGatewayContext<Resolved
               from: payload.sender?.display_name || payload.sender?.username || senderId,
               timestamp: parseTimestampMs(payload.timestamp),
               envelope: core.reply.resolveEnvelopeFormatOptions(cfg),
-              body: rawBody,
+              body: bodyForAgent,
             });
 
             const ctxPayload = core.reply.finalizeInboundContext({
               Body: body,
-              BodyForAgent: rawBody,
-              RawBody: rawBody,
-              CommandBody: rawBody,
+              BodyForAgent: bodyForAgent,
+              RawBody: commandBody,
+              CommandBody: commandBody,
               From: `csgclaw:user:${senderId}`,
               To: `csgclaw:room:${chatId}`,
               SessionKey: route.sessionKey,
